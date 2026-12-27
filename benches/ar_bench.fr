@@ -1,0 +1,18 @@
+use std::bench::{Bencher, black_box};
+
+use ar::{ArArchive, ArWriter};
+
+#[bench]
+fn ar_write_and_parse_16k(b: &mut Bencher) {
+    let payload = vec![0x42u8; 16 * 1024];
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut w = ArWriter::new();
+        w.add_file("debian-binary", b"2.0\n").unwrap();
+        w.add_file("data.bin", black_box(payload.as_slice()))
+            .unwrap();
+        let bytes = w.finish();
+        let parsed = ArArchive::parse(black_box(&bytes)).unwrap();
+        black_box(parsed.entries().len())
+    });
+}
