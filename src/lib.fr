@@ -1,7 +1,11 @@
 //! Pure-Fero deterministic Unix `ar` archive reader and writer.
 //!
-//! Supports standard GNU/SysV and Debian `.deb` `ar` archives (`!<arch>\n` magic,
-//! 60-byte ASCII member headers, 2-byte alignment padding).
+//! Reads GNU/SysV, BSD (macOS) and Debian `.deb` `ar` archives (`!<arch>\n` magic,
+//! 60-byte ASCII member headers, 2-byte alignment padding), with the long names of
+//! both kinds (`//` with `/123`, and `#1/20`). Symbol tables are left out of the
+//! entries. Thin archives, which hold no data, are an error.
+//!
+//! Writes members with names of up to 16 ASCII bytes.
 //!
 //! # Quick Start
 //!
@@ -23,7 +27,10 @@
 use errors::Error;
 
 const AR_MAGIC: &[u8] = b"!<arch>\n";
+const AR_THIN_MAGIC: &[u8] = b"!<thin>\n";
 const AR_FMAG: &[u8] = b"`\n";
+/// The longest member name read (a path is no longer on any system).
+const MAX_NAME: usize = 4096;
 
 /// Error returned while reading or writing an `ar` archive.
 #[derive(Debug, Error)]
@@ -36,10 +43,55 @@ pub enum ArError {
 /// Result alias for `ar` archive operations.
 pub type Result<T> = std::result::Result<T, ArError>;
 
+/// The names of a BSD archive's symbol table.
+const BSD_SYMBOL_TABLES: [&str; 4] = [
+    "__.SYMDEF",
+    "__.SYMDEF SORTED",
+    "__.SYMDEF_64",
+    "__.SYMDEF_64 SORTED",
+];
+
+fn text(b: &[u8]) -> Result<&str> {
+    std::str::from_utf8(b).map_err(|e| ArError::Format(e.to_string()))
+}
+
+/// A header field; blank ones (GNU's `//` has some) are 0.
+fn number(field: &[u8], radix: u32, what: &str) -> Result<u64> {
+    let t = text(field)?.trim();
+    if t.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(t, radix).map_err(|e| ArError::Format(format!("invalid ar {what}: {e}")))
+}
+
+/// N of a GNU name `/N`.
+fn long_name_offset(name: &str) -> Option<usize> {
+    let n = name.strip_prefix('/')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// The name at `at` of the `//` table: up to `/\n` (GNU) or a zero byte
+/// (Windows' `lib`).
+fn long_name(table: &[u8], at: usize) -> Result<&str> {
+    let rest = table
+        .get(at..)
+        .ok_or_else(|| ArError::Format(format!("ar name offset {at} is outside the table")))?;
+    let end = rest
+        .iter()
+        .take(MAX_NAME + 1)
+        .position(|b| *b == b'\n' || *b == 0)
+        .ok_or_else(|| ArError::Format("unterminated long ar name".to_string()))?;
+    let name = text(&rest[..end])?;
+    Ok(name.strip_suffix('/').unwrap_or(name))
+}
+
 /// A single member entry inside an `ar` archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArEntry {
-    /// Member filename (up to 16 ASCII bytes).
+    /// Member filename.
     pub name: String,
     /// Modification timestamp (Unix seconds).
     pub mtime: u64,
@@ -69,12 +121,18 @@ impl ArArchive {
     /// assert_eq!(archive.entries()[0].name, "a.txt");
     /// ```
     pub fn parse(bytes: &[u8]) -> Result<ArArchive> {
+        if bytes.starts_with(AR_THIN_MAGIC) {
+            return Err(ArError::Format(
+                "thin ar archives are not supported: their members are other files".to_string(),
+            ));
+        }
         if bytes.len() < 8 || &bytes[0..8] != AR_MAGIC {
             return Err(ArError::Format(
                 "invalid ar archive: missing `!<arch>\\n` magic".to_string(),
             ));
         }
         let mut entries = Vec::new();
+        let mut long_names: &[u8] = &[];
         let mut pos = 8usize;
         while pos < bytes.len() {
             if pos + 60 > bytes.len() {
@@ -86,38 +144,50 @@ impl ArArchive {
                     "invalid ar member header magic".to_string(),
                 ));
             }
-            let name_raw = std::str::from_utf8(&hdr[0..16])
-                .map_err(|e| ArError::Format(e.to_string()))?
-                .trim_end()
-                .trim_end_matches('/');
-            let mtime: u64 = std::str::from_utf8(&hdr[16..28])
-                .map_err(|e| ArError::Format(e.to_string()))?
-                .trim()
-                .parse()
-                .map_err(|e| ArError::Format(format!("invalid ar mtime: {e}")))?;
-            let mode: u32 = u32::from_str_radix(
-                std::str::from_utf8(&hdr[40..48])
-                    .map_err(|e| ArError::Format(e.to_string()))?
-                    .trim(),
-                8,
-            )
-            .map_err(|e| ArError::Format(format!("invalid ar mode: {e}")))?;
-            let size: usize = std::str::from_utf8(&hdr[48..58])
-                .map_err(|e| ArError::Format(e.to_string()))?
-                .trim()
-                .parse()
-                .map_err(|e| ArError::Format(format!("invalid ar size: {e}")))?;
+            let name = text(&hdr[0..16])?.trim_end_matches(' ');
+            let mtime: u64 = number(&hdr[16..28], 10, "mtime")?;
+            let mode = number(&hdr[40..48], 8, "mode")?;
+            let mode = u32::try_from(mode)
+                .map_err(|_| ArError::Format(format!("invalid ar mode: {mode:o}")))?;
+            // (Ten digits at most: it fits.)
+            let size = number(&hdr[48..58], 10, "size")? as usize;
 
             pos += 60;
             if pos + size > bytes.len() {
                 return Err(ArError::Format("truncated ar member payload".to_string()));
             }
-            entries.push(ArEntry {
-                name: name_raw.to_string(),
-                mtime,
-                mode,
-                data: bytes[pos..pos + size].to_vec(),
-            });
+            let mut data = &bytes[pos..pos + size];
+            let name = if name == "//" {
+                // GNU: the table of the long names.
+                long_names = data;
+                None
+            } else if name == "/" || name == "/SYM64/" {
+                // GNU: the symbol table.
+                None
+            } else if let Some(n) = name.strip_prefix("#1/") {
+                // BSD: the name comes before the data.
+                let n = number(n.as_bytes(), 10, "name length")? as usize;
+                if n > data.len() || n > MAX_NAME {
+                    return Err(ArError::Format("invalid ar name length".to_string()));
+                }
+                let name = text(&data[..n])?.trim_end_matches('\0');
+                data = &data[n..];
+                Some(name)
+            } else if let Some(at) = long_name_offset(name) {
+                Some(long_name(long_names, at)?)
+            } else {
+                Some(name.strip_suffix('/').unwrap_or(name))
+            };
+            if let Some(name) = name {
+                if !BSD_SYMBOL_TABLES.contains(&name) {
+                    entries.push(ArEntry {
+                        name: name.to_string(),
+                        mtime,
+                        mode,
+                        data: data.to_vec(),
+                    });
+                }
+            }
             pos += size;
             if pos % 2 == 1 && pos < bytes.len() {
                 pos += 1;
@@ -143,9 +213,15 @@ impl ArArchive {
 }
 
 /// Deterministic `ar` archive builder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ArWriter {
     buf: Vec<u8>,
+}
+
+impl Default for ArWriter {
+    fn default() -> ArWriter {
+        ArWriter::new()
+    }
 }
 
 impl ArWriter {
@@ -163,6 +239,10 @@ impl ArWriter {
     }
 
     /// Appends a member with explicit modification timestamp and file mode.
+    ///
+    /// Fails if `name` is not 1 to 16 ASCII bytes or would not be read back
+    /// as it is: with control characters, a `/` or space at its end, or a name the
+    /// format uses itself (`/...`, `#1/...`, `__.SYMDEF`).
     pub fn add_entry(&mut self, name: &str, mtime: u64, mode: u32, data: &[u8]) -> Result<()> {
         if name.is_empty() || name.len() > 16 || !name.is_ascii() {
             return Err(ArError::Format(
@@ -170,6 +250,14 @@ impl ArWriter {
                 "invalid ar member name `{name}` (must be 1..=16 ASCII bytes)"
             ),
             ));
+        }
+        if name.bytes().any(|b| b.is_ascii_control())
+            || name.ends_with(['/', ' '])
+            || name.starts_with('/')
+            || name.starts_with("#1/")
+            || BSD_SYMBOL_TABLES.contains(&name)
+        {
+            return Err(ArError::Format(format!("reserved ar member name {name:?}")));
         }
         let header = format!(
             "{:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}",
@@ -214,6 +302,111 @@ mod tests {
         assert_eq!(archive.entries().len(), 2);
         assert_eq!(archive.get("odd.txt").unwrap().data, b"123");
         assert_eq!(archive.get("even.txt").unwrap().data, b"1234");
+    }
+
+    // A member as a tool writes it (name and numbers as in the header).
+    fn member(name: &str, mtime: &str, mode: &str, data: &[u8]) -> Vec<u8> {
+        let mut m = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            name,
+            mtime,
+            "",
+            "",
+            mode,
+            data.len()
+        )
+            .into_bytes();
+        m.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            m.push(b'\n');
+        }
+        m
+    }
+
+    fn names_and_data(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        ArArchive::parse(bytes)
+            .unwrap()
+            .into_entries()
+            .into_iter()
+            .map(|e| (e.name, e.data))
+            .collect()
+    }
+
+    // As `llvm-ar --format=gnu` writes: the symbol table, the long names,
+    // the members.
+    #[test]
+    fn reads_gnu_long_names() {
+        let mut a = AR_MAGIC.to_vec();
+        a.extend(member("/", "0", "0", &[0, 0, 0, 0]));
+        a.extend(member(
+            "//",
+            "",
+            "",
+            b"a_long_member_name.txt/\nanother_long_one.o/\n",
+        ));
+        a.extend(member("/0", "7", "100644", b"one"));
+        a.extend(member("short.o/", "0", "644", b"two"));
+        a.extend(member("/24", "0", "644", b"three"));
+        assert_eq!(
+            names_and_data(&a),
+            [
+                ("a_long_member_name.txt".to_string(), b"one".to_vec()),
+                ("short.o".to_string(), b"two".to_vec()),
+                ("another_long_one.o".to_string(), b"three".to_vec()),
+            ]
+        );
+        a.extend(member("/999", "0", "644", b""));
+        assert!(ArArchive::parse(&a).is_err());
+    }
+
+    // As the `ar` of macOS writes.
+    #[test]
+    fn reads_bsd_long_names() {
+        let mut a = AR_MAGIC.to_vec();
+        a.extend(member(
+            "#1/20",
+            "0",
+            "100644",
+            b"__.SYMDEF SORTED\0\0\0\0\x01\x02",
+        ));
+        a.extend(member(
+            "#1/24",
+            "0",
+            "100644",
+            b"a_long_member_name.txt\0\0data",
+        ));
+        a.extend(member("b.txt", "0", "100644", b"b"));
+        assert_eq!(
+            names_and_data(&a),
+            [
+                ("a_long_member_name.txt".to_string(), b"data".to_vec()),
+                ("b.txt".to_string(), b"b".to_vec()),
+            ]
+        );
+        a.extend(member("#1/9", "0", "100644", b"short"));
+        assert!(ArArchive::parse(&a).is_err());
+        assert!(ArArchive::parse(b"!<thin>\n").is_err());
+    }
+
+    #[test]
+    fn default_writer_and_reserved_names() {
+        let mut w = ArWriter::default();
+        w.add_file("a b", b"1").unwrap();
+        for n in [
+            "",
+            "dir/",
+            "x ",
+            "/",
+            "//",
+            "/5",
+            "#1/3",
+            "a\nb",
+            "__.SYMDEF",
+        ] {
+            assert!(w.add_file(n, b"1").is_err(), "{:?}", n);
+        }
+        let entries = names_and_data(&w.finish());
+        assert_eq!(entries, [("a b".to_string(), b"1".to_vec())]);
     }
 
     #[test]
